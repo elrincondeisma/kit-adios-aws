@@ -1,0 +1,23 @@
+# Todo esto engorda la imagen sin aportar nada, y el .env además metería tus
+# contraseñas dentro de una imagen que quizá acabe en un registro
+.env
+.env.*
+!.env.example
+.git
+.github
+node_modules
+vendor
+copias
+storage/logs/*
+storage/framework/cache/*
+storage/framework/sessions/*
+storage/framework/views/*
+
+# Lo genera Composer al instalar, incluyendo los paquetes de desarrollo. Si
+# viaja a la imagen, Laravel arranca buscando clases que ahí no existen
+# (Pail, Telescope, el depurador...) y no levanta.
+bootstrap/cache/*.php
+tests
+phpunit.xml
+README.md
+docs

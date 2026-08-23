@@ -1,0 +1,46 @@
+# Caddy dentro de FrankenPHP. El certificado lo pone Traefik por delante, así
+# que aquí se sirve HTTP a secas: pedir dos veces el mismo certificado solo
+# sirve para agotar el límite de Let's Encrypt.
+{
+	frankenphp
+	auto_https off
+	admin off
+	log {
+		format json
+	}
+}
+
+:8080 {
+	root * /app/public
+
+	# Retirada ordenada.
+	#
+	# Antes de apagar un contenedor, el despliegue crea este fichero. A partir
+	# de ese momento la comprobación de salud responde que no está disponible,
+	# Traefik lo saca del reparto y deja de mandarle peticiones nuevas — pero
+	# las que ya estaban en camino se siguen atendiendo con normalidad.
+	#
+	# Sin esto se pierde una petición en cada despliegue: Traefik reutiliza una
+	# conexión abierta hacia un contenedor que ya se está apagando, y esa
+	# petición no se rechaza (lo que permitiría reintentarla), sino que se queda
+	# colgada hasta que expira.
+	@de_retirada {
+		path /up
+		file /apagando
+	}
+	handle @de_retirada {
+		respond "de retirada" 503
+	}
+
+	encode zstd gzip
+
+	# Los ficheros con huella en el nombre no cambian nunca: se cachean un año
+	@estaticos path /build/* /favicon.ico /robots.txt
+	header @estaticos Cache-Control "public, max-age=31536000, immutable"
+
+	# Que nadie sepa con qué se sirve la página
+	header -Server
+	header -X-Powered-By
+
+	php_server
+}

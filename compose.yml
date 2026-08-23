@@ -1,0 +1,188 @@
+# ==============================================================================
+# El kit Adiós AWS · Laravel en tu propio servidor
+#
+# Seis servicios, ninguno de más:
+#   traefik    reparte el tráfico y renueva los certificados solo
+#   app        Laravel sirviéndose con FrankenPHP (Caddy y PHP en un proceso)
+#   worker     las colas
+#   scheduler  el programador de tareas
+#   mysql      la base de datos
+#   redis      caché, sesiones y la cola de trabajos
+#
+# El código viaja dentro de la imagen, no en un volumen: así lo que se despliega
+# es exactamente lo que se probó, y volver atrás es cambiar de etiqueta.
+# ==============================================================================
+
+name: ${APP_NAME:-laravel}
+
+x-app: &app
+  image: ${APP_IMAGE:-laravel-app}:${APP_VERSION:-latest}
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      PHP_VERSION: ${PHP_VERSION:-8.4}
+  restart: unless-stopped
+  env_file: [.env]
+  environment:
+    APP_ENV: production
+    APP_DEBUG: "false"
+  volumes:
+    # Solo lo que debe sobrevivir a un despliegue. El resto vive en la imagen.
+    - storage:/app/storage/app
+    - logs:/app/storage/logs
+  depends_on:
+    mysql: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  networks: [interna]
+
+services:
+
+  traefik:
+    image: traefik:v3.6
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedByDefault=false
+      - --providers.docker.network=${APP_NAME:-laravel}_publica
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entryPoint.to=websecure
+      - --entrypoints.web.http.redirections.entryPoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.tls.certresolver=letsencrypt
+      # Un certificado no se pide en pruebas: hay un límite semanal y se agota.
+      - --certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:?falta ACME_EMAIL}
+      - --certificatesresolvers.letsencrypt.acme.storage=/certificados/acme.json
+      - --certificatesresolvers.letsencrypt.acme.tlschallenge=true
+      - --accesslog=true
+      - --log.level=INFO
+      # Sin esto, su propia comprobación de salud no tiene a quién preguntar
+      - --ping=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # Solo lectura: si alguien entra en Traefik, no manda sobre Docker
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - certificados:/certificados
+    networks: [publica]
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    labels:
+      - traefik.enable=false
+
+  app:
+    <<: *app
+    networks: [interna, publica]
+    healthcheck:
+      # Laravel trae /up de serie desde la versión 11
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/up"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${APP_NAME:-laravel}_publica
+      - traefik.http.routers.app.rule=Host(`${APP_DOMAIN:?falta APP_DOMAIN}`)
+      - traefik.http.routers.app.entrypoints=websecure
+      - traefik.http.routers.app.tls.certresolver=letsencrypt
+      - traefik.http.services.app.loadbalancer.server.port=8080
+      # Sin esto, al levantar el relevo Traefik mandaría tráfico a un
+      # contenedor que todavía está arrancando
+      - traefik.http.services.app.loadbalancer.healthcheck.path=/up
+      - traefik.http.services.app.loadbalancer.healthcheck.interval=3s
+      # Al retirar la versión anterior queda una rendija de milisegundos en la
+      # que Traefik todavía le manda tráfico y el contenedor ya no escucha.
+      # Con el reintento, esa petición se atiende en el relevo y quien la hizo
+      # no llega a enterarse. Sin esto, cada despliegue pierde alguna petición.
+      - traefik.http.middlewares.reintento.retry.attempts=3
+      - traefik.http.middlewares.reintento.retry.initialInterval=100ms
+      - traefik.http.routers.app.middlewares=seguridad@docker,reintento@docker
+      - traefik.http.middlewares.seguridad.headers.stsSeconds=31536000
+      - traefik.http.middlewares.seguridad.headers.stsIncludeSubdomains=true
+      - traefik.http.middlewares.seguridad.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.seguridad.headers.browserXssFilter=true
+      - traefik.http.middlewares.seguridad.headers.referrerPolicy=strict-origin-when-cross-origin
+
+  worker:
+    <<: *app
+    command: ["php", "artisan", "queue:work", "--tries=3", "--max-time=3600", "--sleep=1"]
+    # Terminar el trabajo en curso antes de morir, en vez de dejarlo a medias
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "php", "artisan", "queue:monitor", "default"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    labels:
+      - traefik.enable=false
+
+  scheduler:
+    <<: *app
+    command: ["php", "artisan", "schedule:work"]
+    healthcheck:
+      # La imagen base trae su propia comprobación, que pregunta al panel de
+      # administración de Caddy. Aquí ese panel está apagado y este contenedor
+      # ni siquiera sirve páginas, así que heredarla lo dejaría marcado como
+      # averiado para siempre. Lo que importa es que el programador siga vivo.
+      test: ["CMD-SHELL", "pgrep -f 'schedule:work' > /dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    labels:
+      - traefik.enable=false
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:?falta DB_DATABASE}
+      MYSQL_USER: ${DB_USERNAME:?falta DB_USERNAME}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?falta DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?falta DB_ROOT_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      # Con este ajuste una escritura confirmada sobrevive a un corte de luz
+      - --innodb-flush-log-at-trx-commit=1
+    volumes:
+      - mysql:/var/lib/mysql
+    networks: [interna]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${DB_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?falta REDIS_PASSWORD}"]
+    volumes:
+      - redis:/data
+    networks: [interna]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  # La base de datos no asoma a internet: solo la alcanza quien está dentro
+  interna:
+    internal: true
+  publica:
+
+volumes:
+  mysql:
+  redis:
+  storage:
+  logs:
+  certificados:
