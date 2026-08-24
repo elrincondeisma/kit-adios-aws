@@ -36,7 +36,7 @@ Cualquier VPS con Ubuntu 24.04 o Debian 12. Con 2 GB de memoria va sobrado.
 
 ```bash
 ssh root@LA-IP-DE-TU-SERVIDOR
-curl -fsSL https://raw.githubusercontent.com/USUARIO/kit-adios-aws/main/scripts/instalar.sh | bash
+curl -fsSL https://raw.githubusercontent.com/elrincondeisma/kit-adios-aws/main/scripts/instalar.sh | bash
 ```
 
 Instala Docker, cierra todos los puertos menos SSH, 80 y 443, activa fail2ban y
@@ -57,7 +57,7 @@ Copia el kit dentro de tu proyecto Laravel:
 
 ```bash
 cd mi-proyecto
-curl -fsSL https://github.com/USUARIO/kit-adios-aws/archive/main.tar.gz \
+curl -fsSL https://github.com/elrincondeisma/kit-adios-aws/archive/main.tar.gz \
   | tar xz --strip-components=1 --exclude='README.md' --exclude='docs'
 
 cp .env.example .env
